@@ -30,9 +30,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.chiller3.rsaf.Preferences
 import com.chiller3.rsaf.R
+import com.chiller3.rsaf.rclone.RcloneConfig
 import com.chiller3.rsaf.rclone.RcloneProvider
 import com.chiller3.rsaf.rclone.RcloneProvider.Companion.documentsUiIntent
 import com.chiller3.rsaf.rclone.RcloneRpc
+import com.chiller3.rsaf.rclone.WebdavService
 import com.chiller3.rsaf.ui.AppScreen
 import com.chiller3.rsaf.ui.BetterSegmentedShapes
 import com.chiller3.rsaf.ui.Preference
@@ -59,6 +61,7 @@ fun EditRemoteScreen(
 
     val remoteState by viewModel.remoteState.collectAsStateWithLifecycle()
     val remoteConfigs by viewModel.remoteConfigs.collectAsStateWithLifecycle()
+    val webdavStatus by WebdavService.status.collectAsStateWithLifecycle()
 
     val requestInteractiveConfiguration = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -168,6 +171,16 @@ fun EditRemoteScreen(
             onVfsOptionsChange = { options, reload ->
                 viewModel.setVfsOptions(options, reload)
             },
+            webdavStatus = webdavStatus[remote],
+            onWebdavChange = { enabled ->
+                viewModel.setWebdav(enabled)
+            },
+            onWebdavAddressChange = { host, port ->
+                viewModel.setWebdavAddress(host, port)
+            },
+            onWebdavLoginChange = { user, pass ->
+                viewModel.setWebdavLogin(user, pass)
+            },
             isVfsCacheDirty = {
                 viewModel.isVfsCacheDirty
             },
@@ -211,15 +224,22 @@ private fun EditRemoteContent(
     onThumbnailsChange: (Boolean) -> Unit,
     onReportUsageChange: (Boolean) -> Unit,
     onVfsOptionsChange: (Map<String, String>, Boolean) -> Unit,
+    webdavStatus: WebdavService.Status?,
+    onWebdavChange: (Boolean) -> Unit,
+    onWebdavAddressChange: (String, Int) -> Unit,
+    onWebdavLoginChange: (String, String) -> Unit,
     isVfsCacheDirty: () -> Boolean,
     contentPadding: PaddingValues = PaddingValues(),
 ) {
     var showVfsWarningDialog by rememberSaveable { mutableStateOf<VfsCacheDeletionReason?>(null) }
     var showRemoteNameDialog by rememberSaveable { mutableStateOf<RemoteNameDialogAction?>(null) }
     var showVfsOptionsDialog by rememberSaveable { mutableStateOf(false) }
+    var showWebdavAddressDialog by rememberSaveable { mutableStateOf(false) }
+    var showWebdavLoginDialog by rememberSaveable { mutableStateOf(false) }
 
     val allowExternalAccess = state.config?.hardBlockedOrDefault == false
     val allowLockedAccess = state.config?.softBlockedOrDefault == false
+    val webdavEnabled = state.config?.webdavOrDefault == true
 
     PreferenceColumn(contentPadding = contentPadding) {
         item(key = "remote") {
@@ -293,6 +313,52 @@ private fun EditRemoteContent(
         }
 
         if (state.config != null) {
+            item(key = "webdav_header") {
+                PreferenceCategory(
+                    title = { Text(text = stringResource(R.string.pref_header_webdav)) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+
+            item(key = "webdav") {
+                SwitchPreference(
+                    checked = webdavEnabled,
+                    onCheckedChange = onWebdavChange,
+                    shapes = BetterSegmentedShapes.top(),
+                    title = { Text(text = stringResource(R.string.pref_edit_remote_webdav_name)) },
+                    summary = { Text(text = webdavSummary(webdavEnabled, webdavStatus)) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+
+            item(key = "webdav_address") {
+                Preference(
+                    onClick = { showWebdavAddressDialog = true },
+                    shapes = BetterSegmentedShapes.middle(),
+                    title = { Text(text = stringResource(R.string.pref_edit_remote_webdav_address_name)) },
+                    summary = {
+                        val host = state.config.webdavHostOrDefault
+                        Text(text = stringResource(
+                            R.string.pref_edit_remote_webdav_address_desc,
+                            host,
+                            state.config.webdavPortOrDefault,
+                            webdavHostLabel(host),
+                        ))
+                    },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+
+            item(key = "webdav_login") {
+                Preference(
+                    onClick = { showWebdavLoginDialog = true },
+                    shapes = BetterSegmentedShapes.bottom(),
+                    title = { Text(text = stringResource(R.string.pref_edit_remote_webdav_login_name)) },
+                    summary = { Text(text = webdavLoginSummary(state.config)) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+
             item(key = "behavior") {
                 PreferenceCategory(
                     title = { Text(text = stringResource(R.string.pref_header_behavior)) },
@@ -352,9 +418,16 @@ private fun EditRemoteContent(
                     checked = state.config.reportUsageOrDefault,
                     onCheckedChange = onReportUsageChange,
                     enabled = allowExternalAccess && state.features?.about == true,
-                    shapes = BetterSegmentedShapes.middle(),
+                    shapes = BetterSegmentedShapes.bottom(),
                     title = { Text(text = stringResource(R.string.pref_edit_remote_report_usage_name)) },
                     summary = { Text(text = reportUsageSummary(state)) },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+
+            item(key = "vfs_header") {
+                PreferenceCategory(
+                    title = { Text(text = stringResource(R.string.pref_header_vfs)) },
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -362,14 +435,60 @@ private fun EditRemoteContent(
             item(key = "vfs_options") {
                 Preference(
                     onClick = { showVfsOptionsDialog = true },
-                    enabled = allowExternalAccess,
-                    shapes = BetterSegmentedShapes.bottom(),
+                    // Always available, since the WebDAV server shares this remote's VFS and the
+                    // options can be set up before turning on either way of accessing it.
+                    shapes = BetterSegmentedShapes.single(),
                     title = { Text(text = stringResource(R.string.pref_edit_remote_vfs_options_name)) },
                     summary = { Text(text = stringResource(R.string.pref_edit_remote_vfs_options_desc)) },
                     modifier = Modifier.animateItem(),
                 )
             }
         }
+    }
+
+    if (showWebdavAddressDialog) {
+        val config = state.config!!
+
+        WebdavAddressDialog(
+            initialHost = config.webdavHostOrDefault,
+            initialPort = config.webdavPortOrDefault,
+            onSelect = { host, port ->
+                onWebdavAddressChange(host, port)
+                showWebdavAddressDialog = false
+            },
+            onDismiss = {
+                showWebdavAddressDialog = false
+            },
+        )
+    }
+
+    if (showWebdavLoginDialog) {
+        val config = state.config!!
+        // Shown hidden by default, like the other password fields.
+        val initialPass = remember {
+            config.webdavPassObscured
+                ?.takeIf { it.isNotEmpty() }
+                ?.let {
+                    try {
+                        RcloneConfig.revealPassword(it).value
+                    } catch (_: Exception) {
+                        ""
+                    }
+                }
+                ?: ""
+        }
+
+        WebdavLoginDialog(
+            initialUser = config.webdavUserOrDefault,
+            initialPass = initialPass,
+            onSelect = { user, pass ->
+                onWebdavLoginChange(user, pass)
+                showWebdavLoginDialog = false
+            },
+            onDismiss = {
+                showWebdavLoginDialog = false
+            },
+        )
     }
 
     showVfsWarningDialog?.let { reason ->
@@ -433,6 +552,24 @@ private fun allowLockedAccessSummary(allowLockedAccess: Boolean) = if (allowLock
 }
 
 @Composable
+private fun webdavSummary(enabled: Boolean, status: WebdavService.Status?) = when {
+    !enabled -> stringResource(R.string.pref_edit_remote_webdav_desc_off)
+    status is WebdavService.Status.Running ->
+        stringResource(R.string.pref_edit_remote_webdav_desc_running, status.url)
+    status is WebdavService.Status.Failed ->
+        stringResource(R.string.pref_edit_remote_webdav_desc_failed, status.error)
+    else -> stringResource(R.string.pref_edit_remote_webdav_desc_starting)
+}
+
+@Composable
+private fun webdavLoginSummary(config: RcloneRpc.RemoteConfig) = when {
+    config.webdavUserOrDefault.isNotEmpty() ->
+        stringResource(R.string.pref_edit_remote_webdav_login_desc_user, config.webdavUserOrDefault)
+    config.hasWebdavLogin -> stringResource(R.string.pref_edit_remote_webdav_login_desc_password_only)
+    else -> stringResource(R.string.pref_edit_remote_webdav_login_desc_none)
+}
+
+@Composable
 private fun reportUsageSummary(state: RemoteState) = when (state.features?.about) {
     null -> stringResource(R.string.pref_edit_remote_report_usage_desc_loading)
     true -> stringResource(R.string.pref_edit_remote_report_usage_desc_supported)
@@ -477,6 +614,10 @@ private fun PreviewEditRemoteScreen() {
                 onThumbnailsChange = {},
                 onReportUsageChange = {},
                 onVfsOptionsChange = { _, _ -> },
+                webdavStatus = null,
+                onWebdavChange = {},
+                onWebdavAddressChange = { _, _ -> },
+                onWebdavLoginChange = { _, _ -> },
                 isVfsCacheDirty = { false },
                 contentPadding = params.contentPadding,
             )

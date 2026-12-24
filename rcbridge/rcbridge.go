@@ -22,9 +22,11 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	ioFs "io/fs"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -37,6 +39,8 @@ import (
 	_ "golang.org/x/mobile/event/key"
 
 	_ "github.com/rclone/rclone/backend/all"
+	// Registers the "webdav" type for the serve/start rc call.
+	_ "github.com/rclone/rclone/cmd/serve/webdav"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
@@ -44,6 +48,7 @@ import (
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/librclone/librclone"
@@ -62,6 +67,12 @@ var (
 	vfsOptValidKeys  = make(map[string]bool)
 	vfsOptStringKeys = make(map[string]bool)
 	stdoutHijackLock goSync.Mutex
+
+	// Running WebDAV servers, keyed by remote (eg. "gdrive:"), with the value
+	// being the ID returned by serve/start. When both locks are needed, lock
+	// vfsLock first.
+	webdavLock    goSync.Mutex
+	webdavServers = make(map[string]string)
 )
 
 func init() {
@@ -390,6 +401,12 @@ func RbCacheClearRemote(remote string, deleteCacheDir bool) {
 	vfsLock.Lock()
 	defer vfsLock.Unlock()
 
+	// The WebDAV server shares this remote's vfs, so it must not outlive it.
+	// The app restarts the server afterwards if it is still enabled.
+	webdavLock.Lock()
+	stopWebdavLocked(remote)
+	webdavLock.Unlock()
+
 	v, ok := vfsInstances[remote]
 	if ok {
 		fs.Logf(remote, "Removing from VFS cache")
@@ -414,6 +431,12 @@ func RbCacheClearRemote(remote string, deleteCacheDir bool) {
 func RbCacheClearAll(deleteCacheDir bool) {
 	vfsLock.Lock()
 	defer vfsLock.Unlock()
+
+	webdavLock.Lock()
+	for remote := range webdavServers {
+		stopWebdavLocked(remote)
+	}
+	webdavLock.Unlock()
 
 	for k, vfs := range vfsInstances {
 		fs.Logf(k, "Removing from VFS cache")
@@ -759,6 +782,11 @@ func getVfs(remote string) (*vfs.VFS, error) {
 	vfsLock.Lock()
 	defer vfsLock.Unlock()
 
+	return getVfsLocked(remote, f)
+}
+
+// Same as getVfs(), but with vfsLock already held and the fs already created.
+func getVfsLocked(remote string, f fs.Fs) (*vfs.VFS, error) {
 	v, ok := vfsInstances[remote]
 	if !ok {
 		fs.Logf(remote, "Creating new VFS instance")
@@ -1365,4 +1393,121 @@ func RbLog(message string) {
 	// This is intentionally logging at the error level because HarmonyOS
 	// devices seem to only preserve error logs.
 	fs.LogLevelPrint(fs.LogLevelError, nil, message)
+}
+
+// Call an rc method in-process with native Go values. Unlike librclone.RPC(),
+// the parameters are not round-tripped through JSON first.
+func callRc(method string, in rc.Params) (rc.Params, error) {
+	call := rc.Calls.Get(method)
+	if call == nil {
+		return nil, fmt.Errorf("rc method not found: %q", method)
+	}
+
+	return call.Fn(context.Background(), in)
+}
+
+func stopWebdavLocked(remote string) {
+	id, ok := webdavServers[remote]
+	if !ok {
+		return
+	}
+
+	delete(webdavServers, remote)
+
+	fs.Logf(remote, "Stopping WebDAV server %s", id)
+	if _, err := callRc("serve/stop", rc.Params{"id": id}); err != nil {
+		fs.Errorf(remote, "Failed to stop WebDAV server %s: %v", id, err)
+	}
+}
+
+// Start a WebDAV server for the specified remote (eg. "gdrive:"), replacing
+// any server that is already running for it. The server shares the remote's
+// vfs instance, and therefore its VFS cache, with the documents provider. If
+// both user and pass are empty, no authentication is required.
+func RbWebdavStart(remote string, host string, port int, user string, pass string, errOut *RbError) bool {
+	if port < 1 || port > 65535 {
+		assignError(errOut, fmt.Errorf("invalid port: %d", port), syscall.EINVAL)
+		return false
+	}
+
+	// This may perform network calls, so do it before taking the locks.
+	f, err := getFs(remote)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+
+	vfsLock.Lock()
+	defer vfsLock.Unlock()
+	webdavLock.Lock()
+	defer webdavLock.Unlock()
+
+	stopWebdavLocked(remote)
+
+	v, err := getVfsLocked(remote, f)
+	if err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+
+	// vfs.New() only reuses an existing vfs if the options are identical.
+	// serve/start converts the options through JSON, so make sure they survive
+	// that unchanged. Otherwise, the server would silently get a second vfs
+	// using the same cache directory as ours.
+	var check vfscommon.Options
+	if err := rc.Reshape(&check, v.Opt); err != nil {
+		assignError(errOut, err, syscall.EINVAL)
+		return false
+	}
+	check.Init(context.Background())
+	if check != v.Opt {
+		assignError(errOut, errors.New("VFS options cannot be shared with the WebDAV server"), syscall.EINVAL)
+		return false
+	}
+
+	in := rc.Params{
+		"type":   "webdav",
+		"fs":     remote,
+		"addr":   net.JoinHostPort(host, strconv.Itoa(port)),
+		"vfsOpt": v.Opt,
+	}
+	if user != "" || pass != "" {
+		in["user"] = user
+		in["pass"] = pass
+	}
+
+	out, err := callRc("serve/start", in)
+	if err != nil {
+		assignError(errOut, err, syscall.EIO)
+		return false
+	}
+
+	id, ok := out["id"].(string)
+	if !ok {
+		assignError(errOut, fmt.Errorf("serve/start returned no id: %v", out), syscall.EIO)
+		return false
+	}
+
+	webdavServers[remote] = id
+	fs.Logf(remote, "Started WebDAV server %s on %v", id, out["addr"])
+
+	return true
+}
+
+// Stop the WebDAV server for the specified remote, if one is running.
+func RbWebdavStop(remote string) {
+	webdavLock.Lock()
+	defer webdavLock.Unlock()
+
+	stopWebdavLocked(remote)
+}
+
+// Whether a WebDAV server is running for the specified remote. This becomes
+// false when the remote's vfs is cleared, which stops its server.
+func RbWebdavIsRunning(remote string) bool {
+	webdavLock.Lock()
+	defer webdavLock.Unlock()
+
+	_, ok := webdavServers[remote]
+	return ok
 }

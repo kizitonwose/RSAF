@@ -15,6 +15,7 @@ import com.chiller3.rsaf.extension.toSingleLineString
 import com.chiller3.rsaf.rclone.RcloneConfig
 import com.chiller3.rsaf.rclone.RcloneRpc
 import com.chiller3.rsaf.rclone.VfsCache
+import com.chiller3.rsaf.rclone.WebdavService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -179,7 +180,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    operation(state.uri, state.password)
+                    try {
+                        operation(state.uri, state.password)
+                    } finally {
+                        // Importing (or restoring the old config after a failed import) clears
+                        // every VFS, which stops all WebDAV servers.
+                        if (state.mode == ImportExportMode.IMPORT) {
+                            WebdavService.reconcile()
+                        }
+                    }
                 }
 
                 _alerts.update { it + success }

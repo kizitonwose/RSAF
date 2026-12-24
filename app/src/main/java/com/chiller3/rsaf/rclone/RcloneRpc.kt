@@ -19,6 +19,18 @@ object RcloneRpc {
     private const val CUSTOM_OPT_THUMBNAILS = CUSTOM_OPT_PREFIX + "thumbnails"
     private const val CUSTOM_OPT_REPORT_USAGE = CUSTOM_OPT_PREFIX + "report_usage"
     private const val CUSTOM_OPT_VFS_OPTIONS_PREFIX = CUSTOM_OPT_PREFIX + "vfs:"
+    private const val CUSTOM_OPT_WEBDAV = CUSTOM_OPT_PREFIX + "webdav"
+    private const val CUSTOM_OPT_WEBDAV_HOST = CUSTOM_OPT_PREFIX + "webdav_host"
+    private const val CUSTOM_OPT_WEBDAV_PORT = CUSTOM_OPT_PREFIX + "webdav_port"
+    private const val CUSTOM_OPT_WEBDAV_USER = CUSTOM_OPT_PREFIX + "webdav_user"
+    // Stored obscured, like rclone's own password options.
+    private const val CUSTOM_OPT_WEBDAV_PASS = CUSTOM_OPT_PREFIX + "webdav_pass"
+
+    /** Only apps on this device can connect. */
+    const val WEBDAV_HOST_LOCAL = "127.0.0.1"
+    /** All devices on the network can connect. */
+    const val WEBDAV_HOST_ALL = "0.0.0.0"
+    val WEBDAV_HOSTS = listOf(WEBDAV_HOST_LOCAL, WEBDAV_HOST_ALL)
 
     // Keep in sync with preferences_edit_remote.xml
     private const val DEFAULT_HARD_BLOCKED = false
@@ -26,6 +38,9 @@ object RcloneRpc {
     private const val DEFAULT_DYNAMIC_SHORTCUT = false
     private const val DEFAULT_THUMBNAILS = true
     private const val DEFAULT_REPORT_USAGE = false
+    private const val DEFAULT_WEBDAV = false
+    private const val DEFAULT_WEBDAV_HOST = WEBDAV_HOST_LOCAL
+    const val DEFAULT_WEBDAV_PORT = 8080
 
     private fun isKnownKey(key: String) =
         !key.startsWith(CUSTOM_OPT_PREFIX)
@@ -35,6 +50,11 @@ object RcloneRpc {
                 || key == CUSTOM_OPT_THUMBNAILS
                 || key == CUSTOM_OPT_REPORT_USAGE
                 || key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX)
+                || key == CUSTOM_OPT_WEBDAV
+                || key == CUSTOM_OPT_WEBDAV_HOST
+                || key == CUSTOM_OPT_WEBDAV_PORT
+                || key == CUSTOM_OPT_WEBDAV_USER
+                || key == CUSTOM_OPT_WEBDAV_PASS
 
     /**
      * Perform an rclone RPC call.
@@ -513,7 +533,7 @@ object RcloneRpc {
     }
 
     /** Convert plain-text password to rclone-obscured password. */
-    private fun obscure(password: String): String {
+    fun obscure(password: String): String {
         val output = invoke("core/obscure", JSONObject(mapOf("clear" to password)))
 
         return output.getString("obscured")
@@ -526,6 +546,12 @@ object RcloneRpc {
         val thumbnails: Boolean? = null,
         val reportUsage: Boolean? = null,
         val vfsOptions: Map<String, String>? = null,
+        val webdav: Boolean? = null,
+        val webdavHost: String? = null,
+        val webdavPort: Int? = null,
+        val webdavUser: String? = null,
+        /** Obscured with [obscure]. */
+        val webdavPassObscured: String? = null,
     ) {
         constructor(config: Map<String, String>) : this(
             hardBlocked = config[CUSTOM_OPT_HARD_BLOCKED]?.toBooleanStrictOrNull(),
@@ -538,6 +564,11 @@ object RcloneRpc {
                 .filter { it.key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) }
                 .associate { it.key.substring(CUSTOM_OPT_VFS_OPTIONS_PREFIX.length) to it.value }
                 .takeIf { it.isNotEmpty() },
+            webdav = config[CUSTOM_OPT_WEBDAV]?.toBooleanStrictOrNull(),
+            webdavHost = config[CUSTOM_OPT_WEBDAV_HOST]?.takeIf { it in WEBDAV_HOSTS },
+            webdavPort = config[CUSTOM_OPT_WEBDAV_PORT]?.toIntOrNull()?.takeIf { it in 1..65535 },
+            webdavUser = config[CUSTOM_OPT_WEBDAV_USER],
+            webdavPassObscured = config[CUSTOM_OPT_WEBDAV_PASS],
         )
 
         fun toMap(): Map<String, String> = buildMap {
@@ -547,6 +578,13 @@ object RcloneRpc {
             thumbnails?.let { put(CUSTOM_OPT_THUMBNAILS, it.toString()) }
             reportUsage?.let { put(CUSTOM_OPT_REPORT_USAGE, it.toString()) }
             vfsOptions?.let { it.mapKeysTo(this) { e -> CUSTOM_OPT_VFS_OPTIONS_PREFIX + e.key } }
+            webdav?.let { put(CUSTOM_OPT_WEBDAV, it.toString()) }
+            webdavHost?.let { put(CUSTOM_OPT_WEBDAV_HOST, it) }
+            webdavPort?.let { put(CUSTOM_OPT_WEBDAV_PORT, it.toString()) }
+            // Empty values mean "no login". setRemoteConfig() unsets the old value first, so an
+            // empty string just leaves the key unset.
+            webdavUser?.takeIf { it.isNotEmpty() }?.let { put(CUSTOM_OPT_WEBDAV_USER, it) }
+            webdavPassObscured?.takeIf { it.isNotEmpty() }?.let { put(CUSTOM_OPT_WEBDAV_PASS, it) }
         }
 
         fun changesKey(key: String): Boolean = when {
@@ -556,6 +594,11 @@ object RcloneRpc {
             key == CUSTOM_OPT_THUMBNAILS -> thumbnails != null
             key == CUSTOM_OPT_REPORT_USAGE -> reportUsage != null
             key.startsWith(CUSTOM_OPT_VFS_OPTIONS_PREFIX) -> vfsOptions != null
+            key == CUSTOM_OPT_WEBDAV -> webdav != null
+            key == CUSTOM_OPT_WEBDAV_HOST -> webdavHost != null
+            key == CUSTOM_OPT_WEBDAV_PORT -> webdavPort != null
+            key == CUSTOM_OPT_WEBDAV_USER -> webdavUser != null
+            key == CUSTOM_OPT_WEBDAV_PASS -> webdavPassObscured != null
             else -> false
         }
 
@@ -571,6 +614,16 @@ object RcloneRpc {
             get() = reportUsage ?: DEFAULT_REPORT_USAGE
         val vfsOptionsOrDefault: Map<String, String>
             get() = vfsOptions ?: emptyMap()
+        val webdavOrDefault: Boolean
+            get() = webdav ?: DEFAULT_WEBDAV
+        val webdavHostOrDefault: String
+            get() = webdavHost ?: DEFAULT_WEBDAV_HOST
+        val webdavPortOrDefault: Int
+            get() = webdavPort ?: DEFAULT_WEBDAV_PORT
+        val webdavUserOrDefault: String
+            get() = webdavUser ?: ""
+        val hasWebdavLogin: Boolean
+            get() = !webdavUser.isNullOrEmpty() || !webdavPassObscured.isNullOrEmpty()
     }
 
     fun setRemoteConfig(remote: String, config: RemoteConfig) {

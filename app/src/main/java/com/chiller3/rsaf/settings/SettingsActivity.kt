@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import com.chiller3.rsaf.AppLock
 import com.chiller3.rsaf.BaseActivity
 import com.chiller3.rsaf.rclone.KeepAliveService
+import com.chiller3.rsaf.rclone.WebdavService
 import com.chiller3.rsaf.ui.theme.AppTheme
 
 class SettingsActivity : BaseActivity() {
@@ -17,6 +18,8 @@ class SettingsActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
 
         KeepAliveService.startWithScanOnce(this)
+        // Brings servers back if Android stopped the service while the app was in the background.
+        WebdavService.reconcile()
     }
 
     @Composable

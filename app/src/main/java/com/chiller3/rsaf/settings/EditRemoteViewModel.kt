@@ -16,6 +16,7 @@ import com.chiller3.rsaf.extension.toSingleLineString
 import com.chiller3.rsaf.rclone.RcloneConfig
 import com.chiller3.rsaf.rclone.RcloneRpc
 import com.chiller3.rsaf.rclone.VfsCache
+import com.chiller3.rsaf.rclone.WebdavService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,6 +65,19 @@ class EditRemoteViewModel : ViewModel() {
     private val _activityActions = MutableStateFlow(EditRemoteActivityActions())
     val activityActions = _activityActions.asStateFlow()
 
+    init {
+        // The WebDAV notification's stop button turns off WebDAV without going through here.
+        viewModelScope.launch {
+            WebdavService.configChanged.collect {
+                val initialized = synchronized(mainLock) { ::_remote.isInitialized }
+                if (initialized) {
+                    // Refreshes after running.
+                    launchOperation {}
+                }
+            }
+        }
+    }
+
     // We intentionally use the same viewmodel instead of creating a new one with unique keys. Old
     // viewmodels never get cleaned up until the composable is removed, so memory usage would grow
     // indefinitely if the remote was continuously renamed.
@@ -98,6 +112,12 @@ class EditRemoteViewModel : ViewModel() {
         return viewModelScope.launch {
             operationLock.withLock {
                 block(remote)
+
+                // Most operations either change WebDAV settings or clear the remote's VFS, which
+                // also stops its WebDAV server.
+                withContext(Dispatchers.IO) {
+                    WebdavService.reconcile()
+                }
 
                 val job = launch {
                     refreshRemotesLocked()
@@ -219,6 +239,35 @@ class EditRemoteViewModel : ViewModel() {
 
     fun setVfsOptions(options: Map<String, String>, reload: Boolean) {
         setCustomOpt(RcloneRpc.RemoteConfig(vfsOptions = options), reload)
+    }
+
+    fun setWebdav(enabled: Boolean) {
+        setCustomOpt(RcloneRpc.RemoteConfig(webdav = enabled))
+    }
+
+    fun setWebdavAddress(host: String, port: Int) {
+        setCustomOpt(RcloneRpc.RemoteConfig(webdavHost = host, webdavPort = port))
+    }
+
+    /** Empty [user] and [pass] turn the login off. */
+    fun setWebdavLogin(user: String, pass: String) {
+        launchOperation { remote ->
+            try {
+                withContext(Dispatchers.IO) {
+                    val passObscured = if (pass.isEmpty()) "" else RcloneRpc.obscure(pass)
+                    RcloneRpc.setRemoteConfig(remote, RcloneRpc.RemoteConfig(
+                        webdavUser = user,
+                        webdavPassObscured = passObscured,
+                    ))
+                }
+            } catch (e: Exception) {
+                // Don't log the config, since it contains the password.
+                Log.w(TAG, "Failed to set $remote WebDAV login", e)
+                _alerts.update {
+                    it + EditRemoteAlert.SetConfigFailed(remote, "webdav_login", e.toSingleLineString())
+                }
+            }
+        }
     }
 
     private fun copyRemote(newRemote: String, delete: Boolean) {

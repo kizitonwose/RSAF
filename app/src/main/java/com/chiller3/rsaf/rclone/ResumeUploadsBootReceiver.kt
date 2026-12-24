@@ -17,8 +17,10 @@ class ResumeUploadsBootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         when (intent?.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED ->
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 KeepAliveService.startWithScanOnce(context)
+                WebdavService.reconcile()
+            }
             else -> Log.w(TAG, "Ignoring unrecognized intent: $intent")
         }
     }

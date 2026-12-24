@@ -543,6 +543,7 @@ class RcloneProvider : DocumentsProvider(), SharedPreferences.OnSharedPreference
         Rcbridge.rbInit()
         RcloneConfig.init(context)
         VfsCache.init(context)
+        WebdavService.init(context)
         updateRcloneVerbosity()
 
         context.registerReceiver(

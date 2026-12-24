@@ -91,7 +91,7 @@ fun PasswordDialog(
 }
 
 @Composable
-private fun TogglablePasswordField(
+internal fun TogglablePasswordField(
     state: TextFieldState,
     modifier: Modifier = Modifier,
     isError: Boolean = false,
