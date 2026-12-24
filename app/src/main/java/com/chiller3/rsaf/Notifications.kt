@@ -120,6 +120,23 @@ class Notifications(private val context: Context) {
             build()
         }
 
+    /** Shown while the last server has stopped and files are still being written or uploaded. */
+    fun createWebdavStoppingNotification(): Notification =
+        Notification.Builder(context, CHANNEL_ID_KEEP_ALIVE).run {
+            setContentTitle(context.getString(R.string.notification_webdav_stopping_title))
+            setContentText(context.getString(R.string.notification_webdav_stopping_desc))
+            setSmallIcon(R.drawable.ic_notifications)
+            setOngoing(true)
+            setOnlyAlertOnce(true)
+
+            // Inhibit 10-second delay when showing persistent notification
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
+
+            build()
+        }
+
     fun createWebdavNotification(status: Map<String, WebdavService.Status>): Notification {
         val message = status.entries
             .sortedBy { it.key }

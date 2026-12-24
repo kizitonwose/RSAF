@@ -1511,3 +1511,20 @@ func RbWebdavIsRunning(remote string) bool {
 	_, ok := webdavServers[remote]
 	return ok
 }
+
+// Return whether the remote's VFS has files open for writing or cached files
+// that are open or waiting to be uploaded. This is false if the remote has no
+// VFS.
+//
+// This may block while a directory is being read from the remote.
+func RbVfsBusy(remote string) bool {
+	vfsLock.Lock()
+	defer vfsLock.Unlock()
+
+	v, ok := vfsInstances[remote]
+	if !ok {
+		return false
+	}
+
+	return v.Busy()
+}

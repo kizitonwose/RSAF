@@ -197,4 +197,6 @@
     <string name="notification_webdav_running">%1$s: %2$s</string>
     <string name="notification_webdav_failed">%1$s: failed to start</string>
     <string name="notification_action_webdav_stop_all">Stop all</string>
+    <string name="notification_webdav_stopping_title">Stopping WebDAV server</string>
+    <string name="notification_webdav_stopping_desc">Waiting for transfers to finish.</string>
 </resources>

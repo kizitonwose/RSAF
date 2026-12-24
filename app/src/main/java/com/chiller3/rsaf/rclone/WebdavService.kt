@@ -6,6 +6,7 @@
 package com.chiller3.rsaf.rclone
 
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import com.chiller3.rsaf.Notifications
@@ -31,6 +33,12 @@ import java.util.concurrent.Executors
 /**
  * Runs a WebDAV server for every remote that has WebDAV turned on. This is a foreground service
  * because Android would otherwise freeze or kill the process while nothing else is using it.
+ *
+ * After the last server stops, the service keeps running until the served remotes have no files
+ * open for writing or waiting to be uploaded, and then for long enough for the VFS cache cleanup to
+ * run. [KeepAliveService] can't do this because it only knows about files opened through
+ * [RcloneProvider], and WebDAV uploads happen synchronously when a file is closed, so they never
+ * show up in the upload queue that it polls.
  *
  * WebDAV is intentionally independent of the remote's external access and locked access settings.
  * Each remote's own WebDAV switch is the only thing that controls it.
@@ -121,6 +129,20 @@ class WebdavService : Service() {
     private val executor = Executors.newSingleThreadExecutor()
     // Only accessed from the executor thread.
     private val applied = mutableMapOf<String, Settings>()
+    // Remotes that had a server since the service started. Only accessed from the executor thread.
+    private val served = mutableSetOf<String>()
+    // Whether the service had to wait for transfers after the last server stopped. Only accessed
+    // from the executor thread.
+    private var waitedForTransfers = false
+    // When to stop waiting for the VFS cache cleanup, in [SystemClock.elapsedRealtime] time. Only
+    // accessed from the executor thread.
+    private var cleanupDeadline: Long? = null
+    // Only accessed from the main thread.
+    private var latestStartId = 0
+    private val recheckRunnable = Runnable {
+        val startId = latestStartId
+        executor.execute { reconcileNow(startId) }
+    }
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
@@ -134,6 +156,7 @@ class WebdavService : Service() {
         super.onDestroy()
 
         isRunning = false
+        handler.removeCallbacks(recheckRunnable)
         releaseWifiLock()
 
         executor.execute {
@@ -153,8 +176,10 @@ class WebdavService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "Received intent: $intent")
 
+        latestStartId = startId
+
         // Must happen soon after every startForegroundService() call.
-        updateForegroundNotification(_status.value)
+        startForeground(notifications.createWebdavNotification(_status.value))
 
         executor.execute {
             if (intent?.action == ACTION_STOP_ALL) {
@@ -236,6 +261,7 @@ class WebdavService : Service() {
                         error,
                     )) {
                     applied[remote] = settings
+                    served.add(remote)
                     Status.Running(settings.host, settings.port)
                 } else {
                     applied.remove(remote)
@@ -255,16 +281,29 @@ class WebdavService : Service() {
         val anyNetwork = newStatus.values.any {
             it is Status.Running && it.host != RcloneRpc.WEBDAV_HOST_LOCAL
         }
+        val finishing = if (anyRunning) {
+            waitedForTransfers = false
+            cleanupDeadline = null
+            false
+        } else {
+            isFinishing()
+        }
 
         handler.post {
+            handler.removeCallbacks(recheckRunnable)
+
             if (anyNetwork) {
                 acquireWifiLock()
-            } else {
+            } else if (!finishing) {
+                // Clients on the network may still be sending a file while finishing.
                 releaseWifiLock()
             }
 
             if (anyRunning) {
-                updateForegroundNotification(newStatus)
+                startForeground(notifications.createWebdavNotification(newStatus))
+            } else if (finishing) {
+                startForeground(notifications.createWebdavStoppingNotification())
+                handler.postDelayed(recheckRunnable, 1000)
             } else if (stopSelfResult(startId)) {
                 // Only stops if no newer reconcile request has arrived since this one. Failures
                 // stay in [status] for the UI to show.
@@ -273,8 +312,39 @@ class WebdavService : Service() {
         }
     }
 
-    private fun updateForegroundNotification(status: Map<String, Status>) {
-        val notification = notifications.createWebdavNotification(status)
+    /**
+     * Whether to keep running after the last server stopped because files are still being written
+     * or uploaded, or because the VFS cache cleanup hasn't had a chance to run yet.
+     */
+    private fun isFinishing(): Boolean {
+        val busy = served.filter { Rcbridge.rbVfsBusy("$it:") }
+        if (busy.isNotEmpty()) {
+            Log.d(TAG, "Waiting for transfers to finish: $busy")
+            waitedForTransfers = true
+            cleanupDeadline = null
+            return true
+        }
+
+        if (waitedForTransfers) {
+            val now = SystemClock.elapsedRealtime()
+            val deadline = cleanupDeadline ?: run {
+                // Same buffer as KeepAliveService.
+                val waitFor = Rcbridge.rbCacheCleanupMaxWaitSeconds() + 5
+                Log.d(TAG, "Waiting $waitFor seconds for VFS cache cleanup")
+                (now + waitFor * 1000).also { cleanupDeadline = it }
+            }
+            if (now < deadline) {
+                return true
+            }
+        }
+
+        served.clear()
+        waitedForTransfers = false
+        cleanupDeadline = null
+        return false
+    }
+
+    private fun startForeground(notification: Notification) {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
