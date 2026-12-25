@@ -89,28 +89,13 @@ fun getVersionCode(triple: VersionTriple): Int {
     return major.shl(8 + 5 + 3) or minor.shl(5 + 3) or triple.second.shl(3)
 }
 
-fun getVersionName(git: Git, triple: VersionTriple): String {
-    val tag = triple.first?.replace(Regex("^v"), "") ?: "NONE"
-
-    return buildString {
-        append(tag)
-
-        if (triple.second > 0) {
-            append(".r")
-            append(triple.second)
-
-            append(".g")
-            git.repository.newObjectReader().use {
-                append(it.abbreviate(triple.third).name())
-            }
-        }
-    }
-}
+fun getVersionName(triple: VersionTriple): String =
+    triple.first?.replace(Regex("^v"), "") ?: "NONE"
 
 val git = Git.open(File(rootDir, ".git"))!!
 val gitVersionTriple = describeVersion(git)
 val gitVersionCode = getVersionCode(gitVersionTriple)
-val gitVersionName = getVersionName(git, gitVersionTriple)
+val gitVersionName = getVersionName(gitVersionTriple)
 
 val projectUrl = "https://github.com/chenxiaolong/RSAF"
 
